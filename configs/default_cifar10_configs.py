@@ -25,6 +25,9 @@ def get_default_configs():
   sampling.noise_removal = True
   sampling.probability_flow = False
   sampling.snr = 0.16
+  # FoxVPSDE sampling grid: 'uniform_time' | 'uniform_logsnr' | 'uniform_variance'.
+  # 'uniform_variance' is only valid when q(t) is monotone (not for vp_linear).
+  sampling.time_grid = 'uniform_time'
 
   # evaluation
   config.eval = evaluate = ml_collections.ConfigDict()
@@ -36,6 +39,11 @@ def get_default_configs():
   evaluate.enable_loss = True
   evaluate.enable_bpd = False
   evaluate.bpd_dataset = 'test'
+  evaluate.sampling_num_scales = 0
+  evaluate.sampling_seed = 0
+  evaluate.loss_seed = 0
+  evaluate.bpd_seed = 0
+  evaluate.include_final_checkpoint = False
 
   # data
   config.data = data = ml_collections.ConfigDict()
@@ -45,6 +53,15 @@ def get_default_configs():
   data.centered = False
   data.uniform_dequantization = False
   data.num_channels = 3
+  # Use -1 for the full dataset, or a CIFAR-10 label in [0, 9] for a
+  # single-class experiment. Statistics default to the train split to retain
+  # the original CIFAR-10 FID protocol.
+  data.cifar10_class = -1
+  data.cifar10_stats_split = 'train'
+  # Optional balanced CIFAR-10 subset. When set, retain this many examples
+  # from each of the ten classes in the corresponding split.
+  data.cifar10_train_per_class = -1
+  data.cifar10_test_per_class = -1
 
   # model
   config.model = model = ml_collections.ConfigDict()
@@ -67,6 +84,10 @@ def get_default_configs():
   optim.grad_clip = 1.
 
   config.seed = 42
+  config.deterministic = False
+  config.cudnn_benchmark = False
+  config.allow_tf32 = False
+  config.allow_fp16_reduced_precision_reduction = False
   config.device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
 
   return config

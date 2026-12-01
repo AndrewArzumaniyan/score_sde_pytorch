@@ -25,6 +25,9 @@ def get_default_configs():
   sampling.noise_removal = True
   sampling.probability_flow = False
   sampling.snr = 0.17
+  # FoxVPSDE sampling grid: 'uniform_time' | 'uniform_logsnr' | 'uniform_variance'.
+  # 'uniform_variance' is only valid when q(t) is monotone (not for vp_linear).
+  sampling.time_grid = 'uniform_time'
 
   # evaluation
   config.eval = evaluate = ml_collections.ConfigDict()
@@ -36,10 +39,22 @@ def get_default_configs():
   evaluate.enable_loss = True
   evaluate.enable_bpd = False
   evaluate.bpd_dataset = 'test'
+  evaluate.sampling_num_scales = 0
+  evaluate.sampling_seed = 0
+  evaluate.loss_seed = 0
+  evaluate.bpd_seed = 0
+  evaluate.include_final_checkpoint = False
 
   # data
   config.data = data = ml_collections.ConfigDict()
   data.dataset = 'CELEBA'
+  data.celeba_dir = 'celeba'
+  # Deterministic prefix-of-the-split subset for smoke/overfit probes; -1 (the
+  # default) means the full split. CelebA has no class labels to balance a
+  # subset by, unlike the CIFAR-10 per-class knobs, so this just takes the
+  # first N paths from list_eval_partition.txt for that split.
+  data.celeba_train_take = -1
+  data.celeba_validation_take = -1
   data.image_size = 64
   data.random_flip = True
   data.uniform_dequantization = False
@@ -67,6 +82,10 @@ def get_default_configs():
   optim.grad_clip = 1.
 
   config.seed = 42
+  config.deterministic = False
+  config.cudnn_benchmark = False
+  config.allow_tf32 = False
+  config.allow_fp16_reduced_precision_reduction = False
   config.device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
 
   return config

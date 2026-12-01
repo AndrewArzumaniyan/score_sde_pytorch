@@ -15,11 +15,19 @@
 
 """Utility functions for computing FID/Inception scores."""
 
+import gc
+import hashlib
+import os
+
 import numpy as np
 import six
 import tensorflow as tf
+import tensorflow_datasets as tfds
 import tensorflow_gan as tfgan
 import tensorflow_hub as tfhub
+from absl import logging
+import datasets as datasets_lib
+from artifact_utils import atomic_savez
 
 try:
   import jax
@@ -44,20 +52,231 @@ def get_inception_model(inceptionv3=False):
     return tfhub.load(INCEPTION_TFHUB)
 
 
-def load_dataset_stats(config):
-  """Load the pre-computed dataset statistics."""
+def _get_stats_filename(config):
+  """Return the dataset statistics path for the configured dataset."""
   if config.data.dataset == 'CIFAR10':
-    filename = 'assets/stats/cifar10_stats.npz'
+    cifar10_class = getattr(config.data, 'cifar10_class', -1)
+    stats_split = getattr(config.data, 'cifar10_stats_split', 'train')
+    if stats_split not in ('train', 'test'):
+      raise ValueError(
+        f'CIFAR-10 statistics split must be train or test, got {stats_split}.')
+    per_class = getattr(config.data, f'cifar10_{stats_split}_per_class', -1)
+    if cifar10_class >= 0 and per_class >= 0:
+      raise ValueError('Set either cifar10_class or a balanced per-class subset, not both.')
+    if cifar10_class >= 0:
+      if cifar10_class > 9:
+        raise ValueError(f'CIFAR-10 class must be in [0, 9], got {cifar10_class}.')
+      return f'assets/stats/cifar10_class_{cifar10_class}_{stats_split}_stats.npz'
+    if per_class >= 0:
+      return f'assets/stats/cifar10_balanced_{per_class}_per_class_{stats_split}_stats.npz'
+    if stats_split == 'train':
+      return 'assets/stats/cifar10_stats.npz'
+    return 'assets/stats/cifar10_test_stats.npz'
   elif config.data.dataset == 'CELEBA':
-    filename = 'assets/stats/celeba_stats.npz'
+    resolution = config.data.image_size
+    source = datasets_lib.get_local_celeba_root(config) or 'tfds'
+    if source != 'tfds':
+      source = os.path.realpath(source)
+      partition_path = os.path.join(source, 'list_eval_partition.txt')
+      source_digest = hashlib.sha256(source.encode('utf-8'))
+      with open(partition_path, 'rb') as partition_file:
+        for block in iter(lambda: partition_file.read(1024 * 1024), b''):
+          source_digest.update(block)
+      source_hash = source_digest.hexdigest()[:12]
+    else:
+      source_hash = hashlib.sha256(b'tfds').hexdigest()[:12]
+    return f'assets/stats/celeba_{resolution}_{source_hash}_stats.npz'
+  elif config.data.dataset == 'AFHQV2':
+    resolution = config.data.image_size
+    identity = datasets_lib.afhqv2_dataset_identity(config)[:12]
+    return f'assets/stats/afhqv2_{resolution}_{identity}_stats.npz'
   elif config.data.dataset == 'LSUN':
-    filename = f'assets/stats/lsun_{config.data.category}_{config.data.image_size}_stats.npz'
+    return f'assets/stats/lsun_{config.data.category}_{config.data.image_size}_stats.npz'
   else:
     raise ValueError(f'Dataset {config.data.dataset} stats not found.')
 
+
+def _compute_cifar10_stats(filename, inception_model, batch_size, config,
+                           split='train'):
+  """Compute and persist CIFAR-10 pool_3 statistics from a TFDS split."""
+  tfds_data_dir = os.environ.get('TFDS_DATA_DIR')
+  ds = tfds.load(
+    'cifar10',
+    split=split,
+    data_dir=tfds_data_dir,
+    shuffle_files=False)
+  ds = datasets_lib.select_cifar10_subset(ds, config, split)
+  ds = ds.map(lambda example: example['image'],
+              num_parallel_calls=tf.data.experimental.AUTOTUNE)
+  ds = ds.batch(batch_size)
+  ds = ds.prefetch(tf.data.experimental.AUTOTUNE)
+
+  pools = []
+  total = 0
+  for batch in ds:
+    gc.collect()
+    latents = run_inception_distributed(batch, inception_model)
+    gc.collect()
+    pools.append(latents['pool_3'].numpy())
+    total += int(batch.shape[0])
+    logging.info('Computed CIFAR-10 dataset stats for %d examples', total)
+
+  pool_3 = np.concatenate(pools, axis=0)
+  try:
+    atomic_savez(
+      filename, overwrite=False, pool_3=pool_3,
+      split=np.asarray(split), num_examples=np.asarray(pool_3.shape[0]))
+  except FileExistsError:
+    logging.info('Dataset stats were published concurrently: %s', filename)
+
+
+def _preprocess_celeba_image(image, resolution):
+  """Match the CelebA preprocessing used by the training/eval dataloader."""
+  image = tf.image.convert_image_dtype(image, tf.float32)
+  image = datasets_lib.central_crop(image, 140)
+  image = datasets_lib.resize_small(image, resolution)
+  # Inception expects images in [0, 255].
+  return image * 255.
+
+
+def _load_local_celeba_image(path, resolution):
+  image = tf.io.read_file(path)
+  image = tf.image.decode_jpeg(image, channels=3)
+  image.set_shape([218, 178, 3])
+  return _preprocess_celeba_image(image, resolution)
+
+
+def _compute_celeba_stats(filename, inception_model, batch_size, config):
+  """Compute and persist CelebA pool_3 statistics from local data or TFDS."""
+  resolution = config.data.image_size
+  local_paths = datasets_lib.get_local_celeba_split_paths('train', config)
+  if local_paths is not None:
+    logging.info('Computing CelebA stats from local directory: %s',
+                 datasets_lib.get_local_celeba_root(config))
+    ds = tf.data.Dataset.from_tensor_slices(local_paths)
+    ds = ds.map(lambda path: _load_local_celeba_image(path, resolution),
+                num_parallel_calls=tf.data.experimental.AUTOTUNE)
+  else:
+    tfds_data_dir = os.environ.get('TFDS_DATA_DIR')
+    ds = tfds.load(
+      'celeb_a',
+      split='train',
+      data_dir=tfds_data_dir,
+      shuffle_files=False)
+    ds = ds.map(lambda example: _preprocess_celeba_image(example['image'], resolution),
+                num_parallel_calls=tf.data.experimental.AUTOTUNE)
+  ds = ds.batch(batch_size)
+  ds = ds.prefetch(tf.data.experimental.AUTOTUNE)
+
+  pools = []
+  total = 0
+  for batch in ds:
+    gc.collect()
+    latents = run_inception_distributed(batch, inception_model)
+    gc.collect()
+    pools.append(latents['pool_3'].numpy())
+    total += int(batch.shape[0])
+    logging.info('Computed CelebA dataset stats for %d examples', total)
+
+  pool_3 = np.concatenate(pools, axis=0)
+  try:
+    atomic_savez(
+      filename, overwrite=False, pool_3=pool_3,
+      resolution=np.asarray(resolution), num_examples=np.asarray(pool_3.shape[0]))
+  except FileExistsError:
+    logging.info('Dataset stats were published concurrently: %s', filename)
+
+
+def _load_afhqv2_image(path, resolution):
+  """Load an official-converter AFHQv2 PNG for Inception evaluation."""
+  image = tf.io.read_file(path)
+  image = tf.image.decode_png(image, channels=3)
+  expected = tf.constant([resolution, resolution, 3], dtype=tf.int32)
+  with tf.control_dependencies([
+      tf.debugging.assert_equal(
+        tf.shape(image), expected,
+        message='AFHQv2 reference images must have the configured resolution')]):
+    image = tf.image.convert_image_dtype(tf.identity(image), tf.float32)
+  return image * 255.
+
+
+def _compute_afhqv2_stats(filename, inception_model, batch_size, config):
+  """Compute pool_3 stats over the complete prepared AFHQv2 dataset."""
+  resolution = config.data.image_size
+  image_paths = datasets_lib.get_local_afhqv2_paths(config)
+  if image_paths is None:
+    raise FileNotFoundError(
+      'Prepared AFHQv2-64 was not found. Run tools/prepare_afhqv2_64.sh.')
+  identity = datasets_lib.afhqv2_dataset_identity(config)
+  logging.info('Computing AFHQv2 stats from %s (%d images)',
+               datasets_lib.get_local_afhqv2_root(config), len(image_paths))
+  ds = tf.data.Dataset.from_tensor_slices(image_paths)
+  ds = ds.map(lambda path: _load_afhqv2_image(path, resolution),
+              num_parallel_calls=tf.data.experimental.AUTOTUNE)
+  ds = ds.batch(batch_size)
+  ds = ds.prefetch(tf.data.experimental.AUTOTUNE)
+
+  pools = []
+  total = 0
+  for batch in ds:
+    gc.collect()
+    latents = run_inception_distributed(batch, inception_model)
+    gc.collect()
+    pools.append(latents['pool_3'].numpy())
+    total += int(batch.shape[0])
+    logging.info('Computed AFHQv2 dataset stats for %d examples', total)
+
+  pool_3 = np.concatenate(pools, axis=0)
+  try:
+    atomic_savez(
+      filename, overwrite=False, pool_3=pool_3,
+      resolution=np.asarray(resolution),
+      num_examples=np.asarray(pool_3.shape[0]),
+      dataset_identity=np.asarray(identity))
+  except FileExistsError:
+    logging.info('Dataset stats were published concurrently: %s', filename)
+
+
+def load_dataset_stats(config, inception_model=None):
+  """Load pre-computed dataset statistics, computing them for supported TFDS datasets if needed."""
+  filename = _get_stats_filename(config)
+  if not tf.io.gfile.exists(filename):
+    logging.info('Dataset stats file %s not found. Computing it.', filename)
+    if inception_model is None:
+      inception_model = get_inception_model()
+    batch_size = getattr(getattr(config, 'eval', None), 'batch_size', 512)
+    if config.data.dataset == 'CIFAR10':
+      _compute_cifar10_stats(
+        filename,
+        inception_model,
+        batch_size,
+        config=config,
+        split=getattr(config.data, 'cifar10_stats_split', 'train'))
+    elif config.data.dataset == 'CELEBA':
+      _compute_celeba_stats(filename, inception_model, batch_size, config)
+    elif config.data.dataset == 'AFHQV2':
+      _compute_afhqv2_stats(filename, inception_model, batch_size, config)
+    else:
+      raise FileNotFoundError(
+        f'Dataset stats file {filename} does not exist. '
+        'Download or compute it before evaluation.')
+
   with tf.io.gfile.GFile(filename, 'rb') as fin:
     stats = np.load(fin)
-    return stats
+    return {key: stats[key] for key in stats.files}
+
+
+def dataset_stats_fingerprint(config):
+  """Content fingerprint used to bind a metric report to reference stats."""
+  filename = _get_stats_filename(config)
+  digest = hashlib.sha256()
+  with tf.io.gfile.GFile(filename, 'rb') as stats_file:
+    while True:
+      block = stats_file.read(1024 * 1024)
+      if not block:
+        break
+      digest.update(block)
+  return digest.hexdigest()
 
 
 def classifier_fn_from_tfhub(output_fields, inception_model,

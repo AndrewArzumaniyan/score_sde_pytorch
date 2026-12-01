@@ -27,6 +27,222 @@ In this fork we:
 - added an exact Fox-reduced `FoxVPSDE` with constant linear drift and colored-noise kernels: Gaussian, Power-law, Mat\'ern $1/2$, and Mat\'ern $3/2$;
 - integrated the new SDE into the continuous training and sampling pipeline with dedicated CIFAR-10 configs;
 - added practical runtime compatibility fixes used in experiments, including fallbacks for custom CUDA ops and mixed TensorFlow/PyTorch startup issues.
+- added controlled Cosine-VP baselines using the schedule from Improved DDPM;
+- added an EDM-preconditioned NCSN++ baseline with the EDM loss, log-normal
+  noise-level distribution, Karras grid, and Algorithm 2 Heun sampler.
+
+### Controlled CelebA ODE sampler comparison
+
+`run_celeba_low_nfe_overnight.sh --ode GPU_ID` reuses the existing GPU queue,
+snapshot/cache handling, checkpoint loader and endpoint IS/FID/KID evaluator.
+The profile evaluates controlled A/B at 200k for training seeds 42/43/44,
+Heun and DPM-Solver++ 2M, 128/256 trajectory network calls, 10k images and
+sampling seed 0: 24 cells. Both methods integrate VP probability flow in
+half-log-SNR, on uniform log-SNR grids with common endpoints. Heun uses
+64/128 two-stage steps; DPM++ uses 128/256 multistep steps. Each adds one
+explicit Tweedie call (total NFE 129/257). No thresholding or extra solver
+step to zero noise is enabled. The two outputs are `x_t` and `tweedie_xt`;
+unclipped inverse-scaled float32 endpoint states are also saved.
+
+These Python changes affect the source fingerprint. Deliver the committed
+revision to a separate Git checkout/worktree, leaving active training
+sources and existing frozen runtimes untouched. Point the new checkout at
+the original data/checkpoint repository, for example on the server:
+
+```bash
+export CELEBA_ODE_INPUT_REPO=/home/e.nuzhin/kovshov-arzumanyan/score_sde_pytorch
+bash run_celeba_low_nfe_overnight.sh --ode --check &&
+bash run_celeba_low_nfe_overnight.sh --ode 3
+docker logs -f --tail 60 celeba-controlled-ode-20261031
+```
+
+The `score-sde-h200` image and one physical GPU are selected by Docker;
+inside the container `CUDA_VISIBLE_DEVICES=0`. Caller-provided container
+cache paths are preserved. The original repository provides seed42 weights,
+CelebA and shared caches; sibling `ab_replication_seed43`/`ab_replication_seed44`
+directories provide the other weights and training manifests. Overrides:
+`CELEBA_ODE_SEED43_ROOT`, `CELEBA_ODE_SEED44_ROOT`, `CELEBA_ODE_OUTPUT`,
+`CELEBA_ODE_CONTAINER`, and `CELEBA_ODE_IMAGE` (for local CPU checks).
+Default output: sibling `celeba_controlled_ode_20261031`, including
+`summary.json`, `snapshot.json`, `logs/queue.state` and per-cell artifacts.
+The launcher requires 40 GiB free, refuses existing output/container names,
+and runs strict checkpoint/EMA and small CUDA solver checks before generation.
+The summary contains points, not bootstrap confidence intervals.
+
+The EM invocation without `--ode` retains its original defaults. CPU checks
+use analytic Gaussian flows, artifact/cache fixtures and a mocked Docker;
+they do not generate real CelebA samples. Optional independent DPM++ comparison
+uses `DPM_SOLVER_REFERENCE` in the test container; no reference code is vendored.
+
+### Cosine-VP and EDM baselines
+
+The new baselines reuse the repository's training loop, logging, checkpoints,
+snapshot samples, and IS/FID/KID evaluation artifacts.  Train them exactly like
+the existing VP/VE/FOX configurations:
+
+```sh
+python main.py --mode=train \
+  --config=configs/vp/cifar10_ncsnpp_cosine_continuous.py \
+  --workdir=workdirs/cifar10_cosine_vp
+
+python main.py --mode=train \
+  --config=configs/edm/cifar10_ncsnpp.py \
+  --workdir=workdirs/cifar10_edm
+```
+
+Two EDM variants are available:
+
+- `configs/edm/*_ncsnpp.py` is the controlled EDM-preconditioned version of
+  this repository's NCSN++;
+- `configs/edm/*_canonical.py` uses the unmodified official NVLabs
+  `EDMPrecond`, DDPM++-preset `SongUNet`, and `AugmentPipe`.
+
+Install the separately licensed official implementation at the pinned commit
+before using the canonical configs:
+
+```sh
+tools/install_official_edm.sh
+
+python main.py --mode=train \
+  --config=configs/edm/cifar10_canonical.py \
+  --workdir=workdirs/cifar10_edm_canonical
+
+python main.py --mode=train \
+  --config=configs/edm/celeba_canonical.py \
+  --workdir=workdirs/celeba_edm_canonical
+
+python main.py --mode=eval \
+  --config=configs/edm/cifar10_canonical.py \
+  --workdir=workdirs/cifar10_edm_canonical --eval_folder=eval
+```
+
+Do this in the host checkout before starting a bind-mounted Docker run. The
+repository mount hides the copy installed inside the image; installing from a
+root container can also leave host files owned by root.
+
+The canonical recipe uses an effective batch of 512 as four microbatches of
+128, a 200M-image training budget, official 10M-image LR warmup, 500k-image
+EMA half-life, and augmentation probability 0.12. The CelebA config transfers
+the official EDM recipe to 64x64 CelebA; it is not a reproduction of a
+published CelebA number from the EDM paper.
+
+CelebA uses the matching configs
+`configs/vp/celeba_ncsnpp_cosine_continuous.py` and
+`configs/edm/celeba_ncsnpp.py`. Evaluation uses the same command and directory
+layout as every other model:
+
+```sh
+python main.py --mode=eval --config=configs/edm/cifar10_ncsnpp.py \
+  --workdir=workdirs/cifar10_edm --eval_folder=eval
+```
+
+Cosine-VP follows Nichol and Dhariwal's `s=0.008` cumulative alpha schedule.
+The continuous SDE stops at `t=0.999` to avoid the mathematical singularity at
+`t=1`; its remaining signal coefficient is approximately `1.56e-3`. EDM uses
+the coefficients and defaults from Karras et al.: `sigma_data=0.5`,
+`P_mean=-1.2`, `P_std=1.2`, `sigma_min=0.002`, `sigma_max=80`, and `rho=7`.
+In the controlled EDM variant, the underlying image network remains this
+repository's NCSN++, so it controls the image architecture, but its current
+10M-image EDM warmup is not optimizer-matched to the older VP/FOX runs. The
+canonical variant instead uses NVLabs' official SongUNet. EDM probability-flow
+BPD is intentionally disabled; sample quality uses the common IS/FID/KID
+protocol. The 18-step Heun sampler uses
+`2 * steps - 1 = 35` network evaluations; when matching an NFE budget, set
+`sampling.edm_num_steps` (or eval-only `eval.sampling_num_scales`) accordingly.
+The official source is not vendored because its CC BY-NC-SA 4.0 license differs
+from this repository's Apache license; see `THIRD_PARTY.md`.
+
+### AFHQv2-64 experiments
+
+AFHQv2 is integrated as an unconditional 64x64 filesystem dataset. Download
+the updated `afhq-v2-dataset`, then convert the complete tree (train and test
+subdirectories together) with the pinned official EDM converter:
+
+```sh
+tools/prepare_afhqv2_64.sh /path/to/afhq-v2-dataset
+```
+
+The prepared directory contains 15,803 uncompressed PNG files and
+`dataset.json`. The loader deliberately accepts only this exact 64x64 format,
+so training and reference-stat computation cannot silently use different
+resize implementations. Set `AFHQV2_DIR` to move the prepared directory;
+otherwise `datasets/afhqv2-64x64` is used.
+
+Matching configs are provided for VP, VE, Cosine-VP, controlled EDM, canonical
+EDM, Gaussian FOX, Matern-3/2 FOX, and the current Matern-3/2 candidate with
+VP-linear drift and kappa 1000. The common launchers select them by
+name and keep the image budget, seed, workdir layout, checkpoints, logs, and
+evaluation artifacts consistent:
+
+```sh
+# Default pilot budget: approximately 6.4M training images, seed 42.
+./run_afhqv2_train.sh cosine_vp
+./run_afhqv2_train.sh ve
+./run_afhqv2_train.sh edm_canonical
+./run_afhqv2_train.sh fox_matern32_vpdrift
+
+# Common 50k-sample IS/FID/KID evaluation of the fourth checkpoint.
+./run_afhqv2_eval_50k.sh cosine_vp 4
+./run_afhqv2_eval_50k.sh edm_canonical 4
+./run_afhqv2_eval_50k.sh fox_matern32_vpdrift 4
+```
+
+Use `TARGET_KIMG`, `SEED`, or `WORKDIR` to define an equal-budget comparison
+run. The canonical config itself defaults to the exact published 200M-image
+budget (`n_iters=781249` because this loop performs `n_iters + 1` updates).
+It follows the official AFHQv2 recipe: unconditional DDPM++, total batch 256,
+channel multipliers
+`1,2,2,2`, learning rate `2e-4`, dropout `0.25`, augmentation probability
+`0.15`, and deterministic 40-step Heun sampling (79 NFE). The launcher uses
+four 64-image microbatches to realize that total batch. Other methods keep
+their native samplers; report NFE beside FID and run a separate
+`eval.sampling_num_scales` ablation for an NFE-matched claim.
+
+The first evaluation computes and caches reference `pool_3` features over all
+15,803 prepared images. The cache filename is tied to a dataset fingerprint.
+Generated samples from every method are scored by the same repository
+TF-GAN/TFHub pipeline; this is the cross-method comparison metric, distinct
+from NVLabs' standalone `fid.py` implementation.
+
+Before allocating a long server run, execute the in-container checks and then
+the two-step GPU smoke for every AFHQv2 method:
+
+```sh
+./run_afhqv2_validation.sh
+./run_afhqv2_smoke.sh
+```
+
+The validation suite creates its own synthetic PNG fixture and does not need
+the real dataset. The GPU smoke requires the prepared AFHQv2 directory, writes
+only temporary checkpoints under `/tmp`, and removes them after each method.
+
+### Reproducibility and artifact identity
+
+`config.seed` is applied to Python, NumPy, PyTorch, TensorFlow, TFDS shuffle,
+and stateless per-example preprocessing. Snapshot/eval RNG streams are isolated
+from training; standalone sampling, loss, and BPD use `eval.sampling_seed`,
+`eval.loss_seed`, and `eval.bpd_seed` respectively.
+
+Each new training workdir contains `run_manifest.json`. Checkpoints are atomic,
+periodic checkpoints are immutable, and incompatible code/config/seed resumes
+fail instead of partially loading. A non-boundary final state is stored as
+`checkpoint_final_step_<actual_step>.pth`; set
+`eval.include_final_checkpoint=True` with the matching `training.n_iters` to
+evaluate it. Each eval folder also has a manifest, so artifacts from another
+checkpoint, sampler, seed, sample count, code version, or reference-statistics
+file are not silently reused. Use a new eval folder after protocol changes.
+
+The default contract fixes stochastic streams, data order, and artifact
+provenance for an unchanged container, dataset, and GPU topology. It does not
+guarantee identical weights or sample bytes, even on the same GPU, because the
+canonical recipe keeps cuDNN benchmarking enabled. `deterministic=True` is a
+strict fail-fast diagnostic mode and additionally requires `PYTHONHASHSEED`,
+`TF_DETERMINISTIC_OPS=1` on the pinned TensorFlow, and
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` to be set before Python starts. Resume restores
+the logical data position by deterministic replay/skip, which can be slow on a
+long run. The official geometric augmentation can itself make strict mode stop
+on a nondeterministic CUDA backward operation; disabling it would no longer be
+the canonical recipe.
 
 ## What does this code do?
 Aside from the **NCSN++** and **DDPM++** models in our paper, this codebase also re-implements many previous score-based models in one place, including **NCSN** from [Generative Modeling by Estimating Gradients of the Data Distribution](https://arxiv.org/abs/1907.05600), **NCSNv2** from [Improved Techniques for Training Score-Based Generative Models](https://arxiv.org/abs/2006.09011), and **DDPM** from [Denoising Diffusion Probabilistic Models](https://arxiv.org/abs/2006.11239). 

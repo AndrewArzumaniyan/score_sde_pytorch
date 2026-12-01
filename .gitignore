@@ -22,3 +22,18 @@ dist/
 
 __pycache__
 .DS_Store
+
+tmp*
+*.npz
+*.log
+workdirs/*
+runs/
+eval/
+eval_*/
+server_audit_*/
+
+# Official NVLabs EDM is installed separately because it is CC BY-NC-SA 4.0.
+third_party/edm/
+
+# Locally downloaded/prepared image datasets.
+datasets/

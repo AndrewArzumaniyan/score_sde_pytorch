@@ -25,6 +25,7 @@ import abc
 from models.utils import from_flattened_numpy, to_flattened_numpy, get_score_fn
 from scipy import integrate
 import sde_lib
+import edm_lib
 from models import utils as mutils
 
 _CORRECTORS = {}
@@ -93,6 +94,28 @@ def get_sampling_fn(config, sde, shape, inverse_scaler, eps):
   """
 
   sampler_name = config.sampling.method
+  endpoint_variants = bool(getattr(config.eval, 'endpoint_denoise_variants', False))
+  if sampler_name.lower() in ('ode_heun', 'ode_dpmpp_2m', 'ode_edm_heun'):
+    from ode_sampling import get_vp_ode_sampler, time_grid_for, VARIANTS
+    # SplicedEpsModel checks one network call per node, which only DPM++ makes.
+    splice_allowed = (sampler_name.lower() == 'ode_dpmpp_2m' and
+                      bool(getattr(config.eval, 'splice_allow_ode', False)))
+    if (not endpoint_variants or not config.training.continuous or
+        not config.sampling.probability_flow or not config.sampling.noise_removal or
+        config.sampling.corrector.lower() != 'none' or
+        config.sampling.time_grid != time_grid_for(sampler_name.lower()) or
+        tuple(getattr(config.eval, 'endpoint_denoise_outputs', ())) != VARIANTS or
+        (bool(getattr(config.eval, 'splice_enabled', False)) and not splice_allowed)):
+      raise ValueError('VP ODE methods require continuous PF-ODE, no corrector/splice, '
+                       'their own grid (uniform-logSNR; Karras for EDM Heun), explicit '
+                       'endpoint denoise and x_t/tweedie_xt outputs.')
+    return get_vp_ode_sampler(sde, shape, inverse_scaler, sampler_name.lower(), eps, config.device)
+  if endpoint_variants and sampler_name.lower() != 'pc':
+    raise ValueError('Endpoint denoise variants require the PC sampler.')
+  if sampler_name.lower() == 'edm':
+    if not isinstance(sde, edm_lib.EDM):
+      raise ValueError('The EDM sampler requires an EDM configuration object.')
+    return get_edm_sampler(sde, shape, inverse_scaler, device=device_from_config(config))
   # Probability flow ODE sampling with black-box ODE solvers
   if sampler_name.lower() == 'ode':
     sampling_fn = get_ode_sampler(sde=sde,
@@ -115,12 +138,63 @@ def get_sampling_fn(config, sde, shape, inverse_scaler, eps):
                                  probability_flow=config.sampling.probability_flow,
                                  continuous=config.training.continuous,
                                  denoise=config.sampling.noise_removal,
+                                 endpoint_variants=endpoint_variants,
+                                 time_grid=config.sampling.time_grid,
                                  eps=eps,
                                  device=config.device)
   else:
     raise ValueError(f"Sampler name {sampler_name} unknown.")
 
   return sampling_fn
+
+
+def device_from_config(config):
+  """Keep sampler device handling uniform across score-SDE and EDM paths."""
+  return config.device
+
+
+def get_edm_sampler(edm, shape, inverse_scaler, device='cuda'):
+  """EDM Algorithm 2: Karras grid, optional churn, Euler + Heun correction."""
+
+  def edm_sampler(model):
+    was_training = model.training
+    model.eval()
+    try:
+      with torch.no_grad():
+        t_steps = edm.noise_levels(device=device, dtype=torch.float64)
+        # Official generate.py draws latents in float32 and Algorithm 2 then
+        # promotes them to float64 for the solver.
+        x_next = torch.randn(
+          *shape, device=device, dtype=torch.float32).to(torch.float64) * t_steps[0]
+        nfe = 0
+
+        for index, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])):
+          x_cur = x_next
+          gamma = edm.churn_gamma(t_cur)
+          t_hat = t_cur * (1.0 + gamma)
+          noise_scale = torch.sqrt(torch.clamp(t_hat ** 2 - t_cur ** 2, min=0.0))
+          x_hat = x_cur + noise_scale * edm.s_noise * torch.randn_like(x_cur)
+
+          sigma_hat = torch.full(
+            (shape[0],), float(t_hat), device=device, dtype=torch.float32)
+          denoised = model(x_hat.to(torch.float32), sigma_hat).to(torch.float64)
+          nfe += 1
+          d_cur = (x_hat - denoised) / t_hat
+          x_next = x_hat + (t_next - t_hat) * d_cur
+
+          if index < edm.N - 1:
+            sigma_next = torch.full(
+              (shape[0],), float(t_next), device=device, dtype=torch.float32)
+            denoised_next = model(x_next.to(torch.float32), sigma_next).to(torch.float64)
+            nfe += 1
+            d_prime = (x_next - denoised_next) / t_next
+            x_next = x_hat + (t_next - t_hat) * (0.5 * d_cur + 0.5 * d_prime)
+
+        return inverse_scaler(x_next.to(torch.float32)), nfe
+    finally:
+      model.train(was_training)
+
+  return edm_sampler
 
 
 class Predictor(abc.ABC):
@@ -178,12 +252,15 @@ class EulerMaruyamaPredictor(Predictor):
   def __init__(self, sde, score_fn, probability_flow=False):
     super().__init__(sde, score_fn, probability_flow)
 
-  def update_fn(self, x, t):
-    dt = -1. / self.rsde.N
+  def update_fn(self, x, t, dt=None):
+    if dt is None:
+      dt = torch.tensor(-1. / self.rsde.N, device=t.device, dtype=t.dtype)
+    elif not torch.is_tensor(dt):
+      dt = torch.tensor(dt, device=t.device, dtype=t.dtype)
     z = torch.randn_like(x)
     drift, diffusion = self.rsde.sde(x, t)
     x_mean = x + drift * dt
-    x = x_mean + diffusion[:, None, None, None] * np.sqrt(-dt) * z
+    x = x_mean + diffusion[:, None, None, None] * torch.sqrt(-dt) * z
     return x, x_mean
 
 
@@ -213,8 +290,9 @@ class AncestralSamplingPredictor(Predictor):
   def vesde_update_fn(self, x, t):
     sde = self.sde
     timestep = (t * (sde.N - 1) / sde.T).long()
-    sigma = sde.discrete_sigmas[timestep]
-    adjacent_sigma = torch.where(timestep == 0, torch.zeros_like(t), sde.discrete_sigmas.to(t.device)[timestep - 1])
+    discrete_sigmas = sde.discrete_sigmas.to(t.device)
+    sigma = discrete_sigmas[timestep]
+    adjacent_sigma = torch.where(timestep == 0, torch.zeros_like(t), discrete_sigmas[timestep - 1])
     score = self.score_fn(x, t)
     x_mean = x + score * (sigma ** 2 - adjacent_sigma ** 2)[:, None, None, None]
     std = torch.sqrt((adjacent_sigma ** 2 * (sigma ** 2 - adjacent_sigma ** 2)) / (sigma ** 2))
@@ -263,19 +341,19 @@ class LangevinCorrector(Corrector):
     sde = self.sde
     score_fn = self.score_fn
     n_steps = self.n_steps
-    target_snr = self.snr
+    target_snr = torch.as_tensor(self.snr, device=x.device, dtype=x.dtype)
     if isinstance(sde, sde_lib.VPSDE) or isinstance(sde, sde_lib.subVPSDE):
       timestep = (t * (sde.N - 1) / sde.T).long()
-      alpha = sde.alphas.to(t.device)[timestep]
+      alpha = sde.alphas.to(device=x.device, dtype=x.dtype)[timestep]
     else:
-      alpha = torch.ones_like(t)
+      alpha = torch.ones_like(t, device=x.device, dtype=x.dtype)
 
     for i in range(n_steps):
       grad = score_fn(x, t)
       noise = torch.randn_like(x)
       grad_norm = torch.norm(grad.reshape(grad.shape[0], -1), dim=-1).mean()
       noise_norm = torch.norm(noise.reshape(noise.shape[0], -1), dim=-1).mean()
-      step_size = (target_snr * noise_norm / grad_norm) ** 2 * 2 * alpha
+      step_size = ((target_snr * noise_norm / grad_norm) ** 2 * 2 * alpha).to(x.dtype)
       x_mean = x + step_size[:, None, None, None] * grad
       x = x_mean + torch.sqrt(step_size * 2)[:, None, None, None] * noise
 
@@ -300,19 +378,19 @@ class AnnealedLangevinDynamics(Corrector):
     sde = self.sde
     score_fn = self.score_fn
     n_steps = self.n_steps
-    target_snr = self.snr
+    target_snr = torch.as_tensor(self.snr, device=x.device, dtype=x.dtype)
     if isinstance(sde, sde_lib.VPSDE) or isinstance(sde, sde_lib.subVPSDE):
       timestep = (t * (sde.N - 1) / sde.T).long()
-      alpha = sde.alphas.to(t.device)[timestep]
+      alpha = sde.alphas.to(device=x.device, dtype=x.dtype)[timestep]
     else:
-      alpha = torch.ones_like(t)
+      alpha = torch.ones_like(t, device=x.device, dtype=x.dtype)
 
-    std = self.sde.marginal_prob(x, t)[1]
+    std = self.sde.marginal_prob(x, t)[1].to(device=x.device, dtype=x.dtype)
 
     for i in range(n_steps):
       grad = score_fn(x, t)
       noise = torch.randn_like(x)
-      step_size = (target_snr * std) ** 2 * 2 * alpha
+      step_size = ((target_snr * std) ** 2 * 2 * alpha).to(x.dtype)
       x_mean = x + step_size[:, None, None, None] * grad
       x = x_mean + noise * torch.sqrt(step_size * 2)[:, None, None, None]
 
@@ -330,7 +408,7 @@ class NoneCorrector(Corrector):
     return x, x
 
 
-def shared_predictor_update_fn(x, t, sde, model, predictor, probability_flow, continuous):
+def shared_predictor_update_fn(x, t, sde, model, predictor, probability_flow, continuous, dt=None):
   """A wrapper that configures and returns the update function of predictors."""
   score_fn = mutils.get_score_fn(sde, model, train=False, continuous=continuous)
   if predictor is None:
@@ -338,6 +416,8 @@ def shared_predictor_update_fn(x, t, sde, model, predictor, probability_flow, co
     predictor_obj = NonePredictor(sde, score_fn, probability_flow)
   else:
     predictor_obj = predictor(sde, score_fn, probability_flow)
+  if isinstance(predictor_obj, EulerMaruyamaPredictor):
+    return predictor_obj.update_fn(x, t, dt=dt)
   return predictor_obj.update_fn(x, t)
 
 
@@ -352,9 +432,23 @@ def shared_corrector_update_fn(x, t, sde, model, corrector, continuous, snr, n_s
   return corrector_obj.update_fn(x, t)
 
 
+def get_initial_sample(sde, shape, timesteps, device):
+  """Shared finite-endpoint Gaussian prior for PC and fixed-budget ODE sampling."""
+  x = sde.prior_sampling(shape).to(device)
+  lambda_min = getattr(sde, 'sampling_logsnr_min', None)
+  lambda_max = getattr(sde, 'sampling_logsnr_max', None)
+  if lambda_min is None and lambda_max is None:
+    return x
+  t0 = torch.full((shape[0],), timesteps[0].item(), device=device, dtype=x.dtype)
+  marginal_std = sde.marginal_prob(torch.zeros_like(x), t0)[1][0]
+  native_prior_std = float(getattr(sde, '_prior_std', 1.0))
+  return x * (marginal_std / native_prior_std)
+
+
 def get_pc_sampler(sde, shape, predictor, corrector, inverse_scaler, snr,
                    n_steps=1, probability_flow=False, continuous=False,
-                   denoise=True, eps=1e-3, device='cuda'):
+                   denoise=True, time_grid='uniform_time', eps=1e-3,
+                   device='cuda', endpoint_variants=False):
   """Create a Predictor-Corrector (PC) sampler.
 
   Args:
@@ -367,7 +461,8 @@ def get_pc_sampler(sde, shape, predictor, corrector, inverse_scaler, snr,
     n_steps: An integer. The number of corrector steps per predictor update.
     probability_flow: If `True`, solve the reverse-time probability flow ODE when running the predictor.
     continuous: `True` indicates that the score model was continuously trained.
-    denoise: If `True`, add one-step denoising to the final samples.
+    denoise: If `True`, return the mean of the final predictor step.
+    endpoint_variants: Return paired x_mean, x_t and Tweedie(x_t) outputs.
     eps: A `float` number. The reverse-time SDE and ODE are integrated to `epsilon` to avoid numerical issues.
     device: PyTorch device.
 
@@ -386,6 +481,19 @@ def get_pc_sampler(sde, shape, predictor, corrector, inverse_scaler, snr,
                                           continuous=continuous,
                                           snr=snr,
                                           n_steps=n_steps)
+  predictor_nfe = 0 if predictor in (None, NonePredictor) else 1
+  corrector_nfe = 0 if corrector in (None, NoneCorrector) else n_steps
+  nfe = sde.N * (predictor_nfe + corrector_nfe)
+  if endpoint_variants and (predictor is not EulerMaruyamaPredictor or
+                            corrector is not NoneCorrector or
+                            probability_flow or not continuous or not denoise):
+    raise ValueError(
+      'Endpoint denoise variants require continuous EM, no corrector, '
+      'probability_flow=False and noise_removal=True.')
+
+  def get_time_grid():
+    return sde.sampling_time_grid(
+      eps, grid=time_grid, device=device, dtype=torch.float32, N=sde.N + 1)
 
   def pc_sampler(model):
     """ The PC sampler funciton.
@@ -397,16 +505,33 @@ def get_pc_sampler(sde, shape, predictor, corrector, inverse_scaler, snr,
     """
     with torch.no_grad():
       # Initial sample
-      x = sde.prior_sampling(shape).to(device)
-      timesteps = torch.linspace(sde.T, eps, sde.N, device=device)
+      timesteps = get_time_grid()
+      x = get_initial_sample(sde, shape, timesteps, device)
 
       for i in range(sde.N):
         t = timesteps[i]
+        next_t = timesteps[i + 1]
+        dt = next_t - t
         vec_t = torch.ones(shape[0], device=t.device) * t
         x, x_mean = corrector_update_fn(x, vec_t, model=model)
-        x, x_mean = predictor_update_fn(x, vec_t, model=model)
+        x, x_mean = predictor_update_fn(x, vec_t, model=model, dt=dt)
 
-      return inverse_scaler(x_mean if denoise else x), sde.N * (n_steps + 1)
+      if endpoint_variants:
+        # The final EM step uses timesteps[-2]; denoise its noisy output at
+        # the actual endpoint timesteps[-1] with one extra network call.
+        end_t = torch.ones(shape[0], device=x.device, dtype=x.dtype) * timesteps[-1]
+        score_fn = get_score_fn(sde, model, train=False, continuous=continuous)
+        score = score_fn(x, end_t)
+        alpha, sigma = sde.marginal_prob(
+          torch.ones_like(x[:, :1, :1, :1]), end_t)
+        x0 = (x + sigma[:, None, None, None] ** 2 * score) / alpha
+        return {
+          'x_mean': inverse_scaler(x_mean),
+          'x_t': inverse_scaler(x),
+          'tweedie_xt': inverse_scaler(x0),
+        }, nfe + 1
+
+      return inverse_scaler(x_mean if denoise else x), nfe
 
   return pc_sampler
 
